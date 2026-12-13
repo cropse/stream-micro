@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from queue import Queue
@@ -198,6 +199,7 @@ def test_app_server_client_sends_handshake_and_parses_thread_list() -> None:
     assert options["text"] is True
     assert options["encoding"] == "utf-8"
     assert options["env"]["CODEX_HOME"] == "C:/codex-home"
+    assert options["creationflags"] == subprocess.DETACHED_PROCESS
 
     written = [json.loads(line) for line in process.stdin.lines]
     assert written[0]["jsonrpc"] == "2.0"
@@ -218,6 +220,48 @@ def test_app_server_client_sends_handshake_and_parses_thread_list() -> None:
             "sourceKinds": ["cli", "vscode", "appServer"],
         },
     }
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console behavior")
+def test_app_server_client_starts_without_a_windows_console_window(tmp_path: Path) -> None:
+    probe = tmp_path / "app_server_probe.py"
+    probe.write_text(
+        """\
+import ctypes
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+if sys.argv[1] == 'app-server':
+    request = json.loads(sys.stdin.readline())
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
+        'has_window': bool(kernel32.GetConsoleWindow()),
+    }}), flush=True)
+else:
+    from stream_micro.plugins.codex import CodexAppServerClient
+
+    command = [str(Path(sys.base_prefix) / 'python.exe'), __file__]
+    with patch('stream_micro.plugins.codex.resolve_codex_command', return_value=command):
+        with CodexAppServerClient('fake-codex') as client:
+            client.start()
+            print(json.dumps(client.initialize()), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    # Match the tray launcher: the parent itself has no console to inherit.
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    result = subprocess.run(
+        [str(pythonw), str(probe), "start"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"has_window": False}
 
 
 def test_app_server_client_reads_chatgpt_rate_limits() -> None:

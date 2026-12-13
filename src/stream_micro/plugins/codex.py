@@ -167,6 +167,7 @@ class CodexAppServerClient:
                 encoding="utf-8",
                 env=environment,
                 shell=False,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
             )
         except OSError as exc:
             raise CodexError(f"Could not start Codex App Server: {exc}") from exc
