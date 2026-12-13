@@ -9,6 +9,7 @@ from queue import Queue
 from tempfile import NamedTemporaryFile
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
@@ -199,7 +200,6 @@ def test_app_server_client_sends_handshake_and_parses_thread_list() -> None:
     assert options["text"] is True
     assert options["encoding"] == "utf-8"
     assert options["env"]["CODEX_HOME"] == "C:/codex-home"
-    assert options["creationflags"] == subprocess.DETACHED_PROCESS
 
     written = [json.loads(line) for line in process.stdin.lines]
     assert written[0]["jsonrpc"] == "2.0"
@@ -207,7 +207,9 @@ def test_app_server_client_sends_handshake_and_parses_thread_list() -> None:
     assert written[0]["method"] == "initialize"
     assert written[0]["params"]["clientInfo"]["name"] == "stream-micro"
     assert written[0]["params"]["clientInfo"]["title"] == "Stream Micro Bridge"
-    assert written[0]["params"]["clientInfo"]["version"] == "0.1.0"
+    from stream_micro import __version__
+
+    assert written[0]["params"]["clientInfo"]["version"] == __version__
     assert written[1] == {"jsonrpc": "2.0", "method": "initialized", "params": {}}
     assert written[2] == {
         "jsonrpc": "2.0",
@@ -222,46 +224,51 @@ def test_app_server_client_sends_handshake_and_parses_thread_list() -> None:
     }
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows console behavior")
-def test_app_server_client_starts_without_a_windows_console_window(tmp_path: Path) -> None:
-    probe = tmp_path / "app_server_probe.py"
-    probe.write_text(
-        """\
-import ctypes
-import json
-import sys
-from pathlib import Path
-from unittest.mock import patch
-
-if sys.argv[1] == 'app-server':
-    request = json.loads(sys.stdin.readline())
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetConsoleWindow.restype = ctypes.c_void_p
-    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {
-        'has_window': bool(kernel32.GetConsoleWindow()),
-    }}), flush=True)
-else:
-    from stream_micro.plugins.codex import CodexAppServerClient
-
-    command = [str(Path(sys.base_prefix) / 'python.exe'), __file__]
-    with patch('stream_micro.plugins.codex.resolve_codex_command', return_value=command):
-        with CodexAppServerClient('fake-codex') as client:
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_app_server_client_uses_no_console_flag_only_on_windows(monkeypatch, platform) -> None:
+    monkeypatch.setattr("stream_micro.process_launch.sys.platform", platform)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(
+        subprocess, "STARTUPINFO", lambda: SimpleNamespace(dwFlags=0, wShowWindow=1), raising=False
+    )
+    monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+    monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
+    process = FakePopen([])
+    with patch("stream_micro.plugins.codex.subprocess.Popen", return_value=process) as popen:
+        client = CodexAppServerClient("fake-codex")
+        try:
             client.start()
-            print(json.dumps(client.initialize()), flush=True)
-""",
-        encoding="utf-8",
-    )
+            options = popen.call_args.kwargs
+            assert options["creationflags"] == (0x08000000 if platform == "win32" else 0)
+            if platform == "win32":
+                assert options["startupinfo"].dwFlags & 1
+                assert options["startupinfo"].wShowWindow == 0
+            else:
+                assert options["startupinfo"] is None
+            assert options["shell"] is False
+            assert options["stdin"] is subprocess.PIPE
+            assert options["stdout"] is subprocess.PIPE
+        finally:
+            client.close()
 
-    # Match the tray launcher: the parent itself has no console to inherit.
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    result = subprocess.run(
-        [str(pythonw), str(probe), "start"],
-        capture_output=True,
-        text=True,
-        timeout=10,
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console regression")
+def test_app_server_client_real_child_has_no_console(monkeypatch) -> None:
+    probe = (
+        "import ctypes,json; "
+        "print(json.dumps({'method':'console_probe','params':"
+        "{'handle':ctypes.windll.kernel32.GetConsoleWindow()}}),flush=True)"
     )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"has_window": False}
+    monkeypatch.setattr(
+        "stream_micro.plugins.codex.resolve_codex_command",
+        lambda _path: [sys.executable, "-c", probe],
+    )
+    client = CodexAppServerClient("test-owned-console-probe")
+    try:
+        client.start()
+        assert client.read_line() == {"method": "console_probe", "params": {"handle": 0}}
+    finally:
+        client.close()
 
 
 def test_app_server_client_reads_chatgpt_rate_limits() -> None:
